@@ -26,6 +26,8 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Build features, train model, generate dashboard
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python 2_fetch_external_factors.py
           python 3_build_features.py
@@ -34,6 +36,7 @@ jobs:
 
       - name: Send Kannada SMS forecast
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SMS_GATEWAY_USER: ${{ secrets.SMS_GATEWAY_USER }}
           SMS_GATEWAY_PASS: ${{ secrets.SMS_GATEWAY_PASS }}
           FATHER_PHONE_NUMBER: ${{ secrets.FATHER_PHONE_NUMBER }}

@@ -10,9 +10,9 @@ Produces: data/features.csv - one row per (Market, Date) with:
 
 STATIONARY & SCALE-INVARIANT DESIGN:
 All predictive price features are expressed as returns, percentage trend gaps,
-or spreads rather than raw rupee levels. This allows the model to generalize
-accurately across different price regimes (e.g. Rs 3,000 in early history to
-Rs 30,000+ modern levels) without out-of-range tree distortions.
+z-scores, intra-day spread skewness, or cross-market spreads rather than raw
+rupee levels. This allows the models to generalize across all price regimes
+without out-of-range tree distortions.
 """
 
 import os
@@ -50,13 +50,15 @@ def load_prices():
     df = df.dropna(subset=["Modal", "Date"])
     df = df[(df["Modal"] > 0) & (df["Date"].dt.year >= START_YEAR)]
 
-    # Arrivals-weighted average Modal price for the day
+    # Arrivals-weighted average Modal/Min/Max price for the day
     def weighted_avg(g):
         w = g["Arrivals"].fillna(0).values + 1e-9
+        min_vals = g["Min"].fillna(g["Modal"])
+        max_vals = g["Max"].fillna(g["Modal"])
         return pd.Series({
             "Modal": float(np.average(g["Modal"], weights=w)),
-            "Min": float(g["Min"].min()) if g["Min"].notna().any() else np.nan,
-            "Max": float(g["Max"].max()) if g["Max"].notna().any() else np.nan,
+            "Min": float(np.average(min_vals, weights=w)),
+            "Max": float(np.average(max_vals, weights=w)),
             "Arrivals": float(g["Arrivals"].sum()),
         })
 
@@ -91,7 +93,8 @@ def load_prices():
 
 def add_price_features(df):
     """
-    Constructs stationary return, momentum, volatility, and mean-reversion features.
+    Constructs stationary return, momentum, volatility, z-score,
+    intra-day spread skewness, and arrival shock features.
     """
     out = []
     for market, g in df.groupby("Market"):
@@ -120,15 +123,33 @@ def add_price_features(df):
         g["vol_4"] = r.shift(1).rolling(4, min_periods=2).std()
         g["vol_12"] = r.shift(1).rolling(12, min_periods=4).std()
 
-        # Mean-reversion trend gaps (log price vs log rolling means)
+        # Mean-reversion trend gaps (log price vs log rolling means / EWMA)
+        roll_mean_4 = g["Modal"].shift(1).rolling(4, min_periods=2).mean()
         roll_mean_12 = g["Modal"].shift(1).rolling(12, min_periods=4).mean()
         roll_mean_26 = g["Modal"].shift(1).rolling(26, min_periods=8).mean()
-        g["trend_gap_12"] = np.log(g["modal_lag_1"]) - np.log(roll_mean_12)
-        g["trend_gap_26"] = np.log(g["modal_lag_1"]) - np.log(roll_mean_26)
+        g["trend_gap_4"] = lp.shift(1) - np.log(roll_mean_4)
+        g["trend_gap_12"] = lp.shift(1) - np.log(roll_mean_12)
+        g["trend_gap_26"] = lp.shift(1) - np.log(roll_mean_26)
+        g["ewma_gap_6"] = lp.shift(1) - lp.shift(1).ewm(span=6, min_periods=2).mean()
+
+        # Price acceleration & volatility-normalized z-scores
+        g["price_accel"] = g["ret_lag_1"] - g["ret_lag_2"]
+        g["zscore_12"] = g["trend_gap_12"] / (g["vol_12"] + 0.01)
+        g["zscore_26"] = g["trend_gap_26"] / (g["vol_12"] + 0.01)
+        g["up_ratio_8"] = (r.shift(1) > 0).rolling(8, min_periods=3).mean()
+
+        # Intra-day range & modal skewness from PREVIOUS tender (buyer demand pressure)
+        min_l1 = g["Min"].shift(1)
+        max_l1 = g["Max"].shift(1)
+        mod_l1 = g["Modal"].shift(1)
+        rng = (max_l1 - min_l1).clip(lower=0)
+        g["range_pct_lag1"] = rng / mod_l1
+        g["modal_pos_lag1"] = np.where(rng > 0, (mod_l1 - min_l1) / rng, 0.5).clip(0.0, 1.0)
 
         # Supply signal: arrivals shock relative to 12-tender average
         a = np.log1p(g["Arrivals"].shift(1).clip(lower=0))
         g["arr_ratio"] = a - a.rolling(12, min_periods=4).mean()
+        g["arr_chg_1"] = a - a.shift(1)
         g["arrivals_lag_1"] = g["Arrivals"].shift(1)
         g["arrivals_roll_mean_4"] = g["Arrivals"].shift(1).rolling(4, min_periods=1).mean()
 
@@ -141,40 +162,54 @@ def add_price_features(df):
 
 def add_cross_market_features(df):
     """
-    Computes spread and relative returns between Arasikere and Tiptur.
-    Uses point-in-time merge_asof (strictly past date, no leakage).
+    Computes exact cross-market spread, un-diluted neighbour returns, and
+    signal freshness using point-in-time merge_asof (strictly past date, no leakage).
     """
-    out = []
-    both = df.pivot(index="Date", columns="Market", values="Modal").sort_index().ffill()
+    market_series = {}
+    for m, g in df.groupby("Market"):
+        g = g.sort_values("Date").copy()
+        lp = np.log(g["Modal"])
+        g["own_ret_1"] = lp.diff(1)
+        g["own_ret_2"] = lp.diff(2)
+        market_series[m] = g[["Date", "Modal", "own_ret_1", "own_ret_2"]].rename(columns={
+            "Date": "other_date",
+            "Modal": "other_market_last_price",
+            "own_ret_1": "other_ret_1",
+            "own_ret_2": "other_ret_2",
+        })
 
+    out = []
     for market, g in df.groupby("Market"):
         g = g.sort_values("Date").copy()
-        other = [c for c in both.columns if c != market][0]
-        
-        # Other market's most recent known price strictly before this date
-        o = both[other].shift(1).reindex(g["Date"], method="ffill").values
-        g["other_market_last_price"] = o
-        
-        # Log-spread: is current market cheap or expensive relative to neighbour?
-        g["spread_other"] = np.log(g["modal_lag_1"].values) - np.log(o)
-        
-        # Neighbour market's 2-tender return
-        other_ret = np.log(both[other].shift(1)).diff(2).reindex(g["Date"], method="ffill").values
-        g["other_ret_4d"] = other_ret
+        other = [m for m in market_series if m != market][0]
+        other_df = market_series[other].sort_values("other_date")
 
-        out.append(g)
+        merged = pd.merge_asof(
+            g, other_df, left_on="Date", right_on="other_date",
+            direction="backward", allow_exact_matches=False
+        )
+        merged["spread_other"] = np.log(merged["modal_lag_1"]) - np.log(merged["other_market_last_price"])
+        merged["other_age_days"] = (merged["Date"] - merged["other_date"]).dt.days.clip(upper=14)
+        freshness = np.exp(-merged["other_age_days"] / 3.0)
+        merged["spread_other_fresh"] = merged["spread_other"] * freshness
+        merged["other_ret_1_fresh"] = merged["other_ret_1"] * freshness
+        merged = merged.drop(columns=["other_date"])
+        out.append(merged)
+
     return pd.concat(out, ignore_index=True)
 
 
 def add_calendar_features(df):
     """
-    Adds cyclical annual seasonality and calendar context.
+    Adds cyclical annual seasonality and tender-position calendar context.
     """
     df["day_of_week"] = df["Date"].dt.dayofweek
     df["month"] = df["Date"].dt.month
     df["year"] = df["Date"].dt.year
     df["month_sin"] = np.sin(2.0 * np.pi * df["month"] / 12.0)
     df["month_cos"] = np.cos(2.0 * np.pi * df["month"] / 12.0)
+    # First tender of week (Mon for Tiptur, Tue for Arsikere) vs mid-week (Thu/Fri)
+    df["is_first_tender_of_week"] = df["day_of_week"].isin([0, 1]).astype(float)
     df["is_tiptur_tenderday"] = df["day_of_week"].isin(TENDER_DOW["TIPTUR"]).astype(int)
     df["is_arsikere_tenderday"] = df["day_of_week"].isin(TENDER_DOW["ARSIKERE"]).astype(int)
     return df
@@ -182,14 +217,15 @@ def add_calendar_features(df):
 
 def add_external_features(df):
     """
-    Merges external factors (oil, FX, weather, festival) with a 7-day publication lag
-    to guarantee strict leak-free predictive integrity.
+    Merges external factors (oil, FX, INR-landed oil, weather, festival) with
+    a 7-day publication lag to guarantee strict leak-free predictive integrity.
     """
     if not os.path.exists(EXTERNAL_CSV):
         print(f"  NOTE: {EXTERNAL_CSV} not found - continuing with price/calendar features.")
-        for col in ["oil_chg_30d", "oil_chg_90d", "fx_chg_30d", "rain_90d", "rain_30d",
-                    "is_festival_window", "coconut_oil_price_usd_per_mt", "usd_inr_rate",
-                    "rainfall_mm", "temp_c", "rainfall_roll_90"]:
+        for col in ["oil_chg_30d", "oil_chg_90d", "fx_chg_30d", "oil_inr_chg_30d",
+                    "rain_90d", "rain_30d", "is_festival_window",
+                    "coconut_oil_price_usd_per_mt", "coconut_oil_price_change_1m",
+                    "usd_inr_rate", "rainfall_mm", "temp_c", "rainfall_roll_90"]:
             df[col] = 0.0
         return df
 
@@ -206,6 +242,7 @@ def add_external_features(df):
     ext_feats["oil_chg_30d"] = np.log(oil / oil.shift(30))
     ext_feats["oil_chg_90d"] = np.log(oil / oil.shift(90))
     ext_feats["fx_chg_30d"] = np.log(fx / fx.shift(30))
+    ext_feats["oil_inr_chg_30d"] = ext_feats["oil_chg_30d"] + ext_feats["fx_chg_30d"]
 
     # Raw display fields (for dashboard UI cards)
     ext_feats["coconut_oil_price_usd_per_mt"] = oil
@@ -234,13 +271,14 @@ def add_external_features(df):
         g = g.sort_values("Date").copy()
         m_lower = market.lower()
         sub_ext = ext_feats.reindex(g["Date"], method="ffill")
-        
+
         g["oil_chg_30d"] = sub_ext["oil_chg_30d"].values
         g["oil_chg_90d"] = sub_ext["oil_chg_90d"].values
         g["fx_chg_30d"] = sub_ext["fx_chg_30d"].values
+        g["oil_inr_chg_30d"] = sub_ext["oil_inr_chg_30d"].values
         g["rain_90d"] = sub_ext.get(f"rain_90d_{m_lower}", pd.Series(0.0, index=g.index)).values
         g["rain_30d"] = sub_ext.get(f"rain_30d_{m_lower}", pd.Series(0.0, index=g.index)).values
-        
+
         # Display columns for dashboard
         g["coconut_oil_price_usd_per_mt"] = sub_ext["coconut_oil_price_usd_per_mt"].values
         g["coconut_oil_price_change_1m"] = sub_ext["oil_chg_30d"].values
@@ -260,10 +298,10 @@ def main():
     prices = load_prices()
     print(f"  {len(prices)} clean tender rows across markets since {START_YEAR}")
 
-    print("Adding stationary price return and momentum features...")
+    print("Adding stationary price return, z-score, and spread features...")
     df = add_price_features(prices)
 
-    print("Adding cross-market spread and relative returns...")
+    print("Adding exact cross-market spread, return, and freshness features...")
     df = add_cross_market_features(df)
 
     print("Adding cyclical calendar features...")
@@ -273,7 +311,10 @@ def main():
     df = add_external_features(df)
 
     # Require minimum lookback so trend features are fully formed
-    clean_valid = df.dropna(subset=["target", "ret_lag_4", "ret_sum_12", "vol_12", "trend_gap_26"]).reset_index(drop=True)
+    clean_valid = df.dropna(subset=[
+        "target", "ret_lag_5", "ret_sum_12", "vol_12", "trend_gap_26",
+        "spread_other", "other_ret_2"
+    ]).reset_index(drop=True)
     clean_valid = clean_valid.sort_values(["Market", "Date"]).reset_index(drop=True)
 
     os.makedirs(DATA_DIR, exist_ok=True)

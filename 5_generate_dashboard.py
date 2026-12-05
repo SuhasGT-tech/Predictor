@@ -1,18 +1,17 @@
 """
-Generate dashboard.html - a single static HTML file you open in your
-browser after each pipeline run. Shows:
-  - Predicted Modal price for the NEXT upcoming tender day, per market
-    (Tiptur: Mon/Thu, Arasikere: Tue/Fri)
-  - Recent price history chart with the prediction plotted alongside
+Generate dashboard.html (and docs/index.html) - a single static HTML file you
+open in your browser after each pipeline run. Shows:
+  - Predicted Modal price + calibrated 80% expected range for the NEXT upcoming
+    tender day, per market (Tiptur: Mon/Thu, Arasikere: Tue/Fri)
+  - AI Market Intelligence advisory (Google Gemini Free Tier + Agronomic Engine)
+    in both English and Kannada
+  - Recent price history chart with 10-tender directional forecast
   - What's driving the prediction (feature importances)
-  - The external factors currently feeding the model
-  - Model validation accuracy (MAE / MAPE) from the last training run
+  - Model validation accuracy (MAE / MAPE / Directional Accuracy)
 
 USAGE
 -----
     python 5_generate_dashboard.py
-
-Then open dashboard.html in any browser (double-click it).
 """
 
 import os
@@ -24,11 +23,11 @@ import numpy as np
 import pandas as pd
 import joblib
 
-# Ensure model_utils can be imported both when run directly and when imported
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import model_utils
+from ai_advisor import get_ai_market_advisory
 
 try:
     import holidays
@@ -46,6 +45,8 @@ TENDER_DAYS = {
     "ARSIKERE": [1, 4],   # Tue, Fri
 }
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November", "December"]
 
 
 def next_tender_date(market, from_date):
@@ -71,73 +72,10 @@ def is_festival_window_for(date):
     return 0, ""
 
 
-def build_future_row(market_hist, feature_cols, target_date, metrics, all_df=None):
-    """
-    Constructs the stationary feature row for the next tender date, using
-    the latest actual tender prices, returns, momentum, spreads, and macro factors.
-    """
-    g = market_hist.sort_values("Date").reset_index(drop=True)
-    last_p = float(g["Modal"].iloc[-1])
-    last_dt = g["Date"].iloc[-1]
-    
-    lp = np.log(g["Modal"])
-    r = lp.diff()
-    
-    # Identify neighbour market price and return for spread features
-    current_market = g["Market"].iloc[-1]
-    other_market = "TIPTUR" if current_market == "ARSIKERE" else "ARSIKERE"
-    if all_df is not None and other_market in all_df["Market"].values:
-        other_g = all_df[all_df["Market"] == other_market].sort_values("Date")
-    else:
-        other_g = g
-    other_p = float(other_g["Modal"].iloc[-1]) if len(other_g) else last_p
-    other_ret = float(np.log(other_g["Modal"]).diff(2).iloc[-1]) if len(other_g) >= 3 else 0.0
-
-    festival_flag, festival_name = is_festival_window_for(target_date)
-
-    row = {
-        "ret_lag_1": float(r.iloc[-1]) if len(r) >= 1 else 0.0,
-        "ret_lag_2": float(r.iloc[-2]) if len(r) >= 2 else 0.0,
-        "ret_lag_3": float(r.iloc[-3]) if len(r) >= 3 else 0.0,
-        "ret_lag_4": float(r.iloc[-4]) if len(r) >= 4 else 0.0,
-        "ret_lag_5": float(r.iloc[-5]) if len(r) >= 5 else 0.0,
-        "ret_sum_4": float(r.iloc[-4:].sum()) if len(r) >= 4 else 0.0,
-        "ret_sum_12": float(r.iloc[-12:].sum()) if len(r) >= 12 else 0.0,
-        "vol_4": float(r.iloc[-4:].std()) if len(r) >= 4 and not pd.isna(r.iloc[-4:].std()) else 0.02,
-        "vol_12": float(r.iloc[-12:].std()) if len(r) >= 12 and not pd.isna(r.iloc[-12:].std()) else 0.03,
-        "trend_gap_12": float(lp.iloc[-1] - np.log(g["Modal"].iloc[-12:].mean())) if len(g) >= 12 else 0.0,
-        "trend_gap_26": float(lp.iloc[-1] - np.log(g["Modal"].iloc[-26:].mean())) if len(g) >= 26 else 0.0,
-        "arr_ratio": float(np.log1p(g["Arrivals"].clip(lower=0)).iloc[-1] - np.log1p(g["Arrivals"].clip(lower=0)).iloc[-12:].mean()) if len(g) >= 12 else 0.0,
-        "gap_days": float((target_date - last_dt.to_pydatetime()).days),
-        "spread_other": float(lp.iloc[-1] - np.log(other_p)),
-        "other_ret_4d": other_ret,
-        "month_sin": float(np.sin(2.0 * np.pi * target_date.month / 12.0)),
-        "month_cos": float(np.cos(2.0 * np.pi * target_date.month / 12.0)),
-        "oil_chg_30d": float(g["oil_chg_30d"].dropna().iloc[-1]) if "oil_chg_30d" in g and g["oil_chg_30d"].notna().any() else 0.0,
-        "oil_chg_90d": float(g["oil_chg_90d"].dropna().iloc[-1]) if "oil_chg_90d" in g and g["oil_chg_90d"].notna().any() else 0.0,
-        "fx_chg_30d": float(g["fx_chg_30d"].dropna().iloc[-1]) if "fx_chg_30d" in g and g["fx_chg_30d"].notna().any() else 0.0,
-        "rain_90d": float(g["rain_90d"].dropna().iloc[-1]) if "rain_90d" in g and g["rain_90d"].notna().any() else 0.0,
-        "rain_30d": float(g["rain_30d"].dropna().iloc[-1]) if "rain_30d" in g and g["rain_30d"].notna().any() else 0.0,
-        "is_festival_window": float(festival_flag),
-    }
-
-    medians = metrics.get("feature_medians", {})
-    for col in feature_cols:
-        if col not in row or pd.isna(row[col]):
-            row[col] = float(medians.get(col, 0.0))
-
-    return pd.DataFrame([{c: row[c] for c in feature_cols}]), festival_name
-
-
-MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June",
-               "July", "August", "September", "October", "November", "December"]
-
-
 def compute_seasonality(g):
     """
-    For each historical row, express its price as a ratio to that YEAR's
-    average price (detrending 15+ years of growth to compare pure calendar-month
-    seasonality).
+    Detrends 15+ years of price growth by expressing each row as a ratio to that
+    year's average price, then averages by calendar month.
     """
     g = g.copy()
     g["year"] = g["Date"].dt.year
@@ -163,57 +101,67 @@ def compute_seasonality(g):
     return result, best, worst
 
 
-def forecast_horizon(market, g, model, feature_cols, metrics, n_tenders=10, all_df=None):
+def forecast_horizon(market, g, other_g, model, feature_cols, metrics, n_tenders=10):
     """
     Recursively forecasts the next `n_tenders` tender days for this market,
-    dynamically rolling forward returns and trend gaps.
+    dynamically updating returns, trend gaps, z-scores, and calendar features.
     """
     g = g.sort_values("Date").reset_index(drop=True)
     medians = metrics.get("feature_medians", {})
 
-    recent_prices = [float(x) for x in g["Modal"].tail(30).tolist()]
-    recent_arrivals = [float(x) for x in g["Arrivals"].tail(12).tolist()]
+    recent_prices = [float(x) for x in g["Modal"].tail(35).tolist()]
+    recent_arrivals = [float(x) for x in g["Arrivals"].tail(15).tolist()]
     current_date = datetime.now()
 
-    other_market = "TIPTUR" if market == "ARSIKERE" else "ARSIKERE"
-    if all_df is not None and other_market in all_df["Market"].values:
-        other_g = all_df[all_df["Market"] == other_market].sort_values("Date")
-    else:
-        other_g = g
-    other_price = float(other_g["Modal"].iloc[-1]) if len(other_g) else recent_prices[-1]
-    other_ret = float(np.log(other_g["Modal"]).diff(2).iloc[-1]) if len(other_g) >= 3 else 0.0
+    other_price = float(other_g["Modal"].iloc[-1]) if other_g is not None and len(other_g) else recent_prices[-1]
+    other_lp = np.log(other_g["Modal"].astype(float)) if other_g is not None and len(other_g) >= 3 else pd.Series([np.log(other_price)] * 3)
+    other_ret_1 = float(other_lp.diff(1).iloc[-1])
+    other_ret_2 = float(other_lp.diff(2).iloc[-1])
+
+    def last_ext(col, default=0.0):
+        if col in g and g[col].notna().any():
+            return float(g[col].dropna().iloc[-1])
+        return float(medians.get(col, default))
 
     static_ext = {
-        "oil_chg_30d": float(g["oil_chg_30d"].dropna().iloc[-1]) if "oil_chg_30d" in g and g["oil_chg_30d"].notna().any() else float(medians.get("oil_chg_30d", 0.0)),
-        "oil_chg_90d": float(g["oil_chg_90d"].dropna().iloc[-1]) if "oil_chg_90d" in g and g["oil_chg_90d"].notna().any() else float(medians.get("oil_chg_90d", 0.0)),
-        "fx_chg_30d": float(g["fx_chg_30d"].dropna().iloc[-1]) if "fx_chg_30d" in g and g["fx_chg_30d"].notna().any() else float(medians.get("fx_chg_30d", 0.0)),
-        "rain_90d": float(g["rain_90d"].dropna().iloc[-1]) if "rain_90d" in g and g["rain_90d"].notna().any() else float(medians.get("rain_90d", 0.0)),
-        "rain_30d": float(g["rain_30d"].dropna().iloc[-1]) if "rain_30d" in g and g["rain_30d"].notna().any() else float(medians.get("rain_30d", 0.0)),
+        "oil_chg_30d": last_ext("oil_chg_30d"),
+        "oil_chg_90d": last_ext("oil_chg_90d"),
+        "fx_chg_30d": last_ext("fx_chg_30d"),
+        "oil_inr_chg_30d": last_ext("oil_inr_chg_30d"),
+        "rain_90d": last_ext("rain_90d"),
+        "rain_30d": last_ext("rain_30d"),
+        "range_pct_lag1": last_ext("range_pct_lag1", 0.05),
+        "modal_pos_lag1": last_ext("modal_pos_lag1", 0.5),
     }
 
     forecast_points = []
     festival_hits = []
 
-    for _ in range(n_tenders):
+    for step in range(n_tenders):
         target_date = next_tender_date(market, current_date)
         festival_flag, festival_name = is_festival_window_for(target_date)
 
-        rets = np.diff(np.log(recent_prices))
-        lag_rets = rets[-5:][::-1] if len(rets) >= 5 else [0.0]*5
+        lp_series = pd.Series(np.log(recent_prices))
+        rets = lp_series.diff().dropna().tolist()
+        lag_rets = rets[-5:][::-1] if len(rets) >= 5 else ([0.0] * 5)
 
-        roll4_ret = float(rets[-4:].sum()) if len(rets) >= 4 else 0.0
-        roll12_ret = float(rets[-12:].sum()) if len(rets) >= 12 else 0.0
-        vol4 = float(np.std(rets[-4:])) if len(rets) >= 4 else 0.02
-        vol12 = float(np.std(rets[-12:])) if len(rets) >= 12 else 0.03
+        vol4 = float(np.std(rets[-4:], ddof=1)) if len(rets) >= 4 else 0.02
+        vol12 = float(np.std(rets[-12:], ddof=1)) if len(rets) >= 12 else 0.03
 
         last_price = recent_prices[-1]
-        mean12 = float(np.mean(recent_prices[-12:]))
-        mean26 = float(np.mean(recent_prices[-26:]))
-        trend_gap12 = float(np.log(last_price) - np.log(mean12))
-        trend_gap26 = float(np.log(last_price) - np.log(mean26))
+        last_lp = float(lp_series.iloc[-1])
+        trend_gap_4 = float(last_lp - np.log(np.mean(recent_prices[-4:])))
+        trend_gap_12 = float(last_lp - np.log(np.mean(recent_prices[-12:])))
+        trend_gap_26 = float(last_lp - np.log(np.mean(recent_prices[-26:])))
+        ewma_gap_6 = float(last_lp - lp_series.ewm(span=6, min_periods=2).mean().iloc[-1])
 
-        arr_series = pd.Series(recent_arrivals)
-        arr_ratio = float(np.log1p(arr_series.iloc[-1]) - np.log1p(arr_series).mean())
+        arr_log = np.log1p(pd.Series(recent_arrivals).clip(lower=0))
+        arr_ratio = float(arr_log.iloc[-1] - arr_log.tail(12).mean())
+        arr_chg_1 = float(arr_log.iloc[-1] - arr_log.iloc[-2]) if len(arr_log) >= 2 else 0.0
+
+        other_age = float(min(14, max(1, 2 + step * 2)))
+        freshness = float(np.exp(-other_age / 3.0))
+        spread_other = float(last_lp - np.log(other_price))
 
         row = {
             "ret_lag_1": float(lag_rets[0]),
@@ -221,18 +169,30 @@ def forecast_horizon(market, g, model, feature_cols, metrics, n_tenders=10, all_
             "ret_lag_3": float(lag_rets[2]) if len(lag_rets) > 2 else 0.0,
             "ret_lag_4": float(lag_rets[3]) if len(lag_rets) > 3 else 0.0,
             "ret_lag_5": float(lag_rets[4]) if len(lag_rets) > 4 else 0.0,
-            "ret_sum_4": roll4_ret,
-            "ret_sum_12": roll12_ret,
+            "ret_sum_4": float(sum(rets[-4:])) if len(rets) >= 4 else 0.0,
+            "ret_sum_12": float(sum(rets[-12:])) if len(rets) >= 12 else 0.0,
             "vol_4": vol4,
             "vol_12": vol12,
-            "trend_gap_12": trend_gap12,
-            "trend_gap_26": trend_gap26,
+            "trend_gap_4": trend_gap_4,
+            "trend_gap_12": trend_gap_12,
+            "trend_gap_26": trend_gap_26,
+            "ewma_gap_6": ewma_gap_6,
+            "price_accel": float(lag_rets[0] - (lag_rets[1] if len(lag_rets) > 1 else 0.0)),
+            "zscore_12": trend_gap_12 / (vol12 + 0.01),
+            "zscore_26": trend_gap_26 / (vol12 + 0.01),
+            "up_ratio_8": float(np.mean([1.0 if x > 0 else 0.0 for x in rets[-8:]])) if len(rets) >= 3 else 0.5,
             "arr_ratio": arr_ratio,
+            "arr_chg_1": arr_chg_1,
             "gap_days": float((target_date - current_date).days),
-            "spread_other": float(np.log(last_price) - np.log(other_price)),
-            "other_ret_4d": other_ret,
+            "is_first_tender_of_week": float(target_date.weekday() in [0, 1]),
             "month_sin": float(np.sin(2.0 * np.pi * target_date.month / 12.0)),
             "month_cos": float(np.cos(2.0 * np.pi * target_date.month / 12.0)),
+            "spread_other": spread_other,
+            "other_ret_1": other_ret_1 if step == 0 else 0.0,
+            "other_ret_2": other_ret_2 if step == 0 else 0.0,
+            "other_age_days": other_age,
+            "spread_other_fresh": spread_other * freshness,
+            "other_ret_1_fresh": (other_ret_1 if step == 0 else 0.0) * freshness,
             "is_festival_window": float(festival_flag),
             **static_ext,
         }
@@ -243,7 +203,6 @@ def forecast_horizon(market, g, model, feature_cols, metrics, n_tenders=10, all_
 
         X = pd.DataFrame([{c: row[c] for c in feature_cols}])
         pred_log_return = float(model.predict(X)[0])
-        # Smooth bounds to prevent compound extrapolation explosion
         pred_log_return = float(np.clip(pred_log_return, -0.04, 0.04))
         pred = last_price * np.exp(pred_log_return)
 
@@ -257,6 +216,8 @@ def forecast_horizon(market, g, model, feature_cols, metrics, n_tenders=10, all_
 
         recent_prices.append(pred)
         recent_arrivals.append(recent_arrivals[-1] if recent_arrivals else 0.0)
+        # Assume neighbour market tracks smoothly toward its equilibrium
+        other_price = 0.5 * other_price + 0.5 * pred
         current_date = target_date
 
     return forecast_points, festival_hits
@@ -279,35 +240,71 @@ def predict_market(market, df):
             metrics = json.load(f)
 
     g = df[df["Market"] == market].copy().sort_values("Date").reset_index(drop=True)
-    target_date = next_tender_date(market, datetime.now())
+    other_m = "ARSIKERE" if market == "TIPTUR" else "TIPTUR"
+    other_g = df[df["Market"] == other_m].copy().sort_values("Date").reset_index(drop=True)
 
-    X_future, festival_name = build_future_row(g, feature_cols, target_date, metrics, all_df=df)
+    target_date = next_tender_date(market, datetime.now())
+    festival_flag, festival_name = is_festival_window_for(target_date)
+
+    X_future, raw_feat_dict = model_utils.build_next_tender_features(
+        market, g, other_g, target_date, festival_flag, feature_cols, metrics
+    )
     lag1_for_pred = float(g["Modal"].iloc[-1])
     pred_log_return = float(model.predict(X_future)[0])
     pred = lag1_for_pred * np.exp(pred_log_return)
+
+    # Calibrated 80% prediction interval from out-of-sample residual quantiles
+    q10 = float(metrics.get("resid_q10", -0.04))
+    q90 = float(metrics.get("resid_q90", 0.04))
+    low_price = round(lag1_for_pred * np.exp(pred_log_return + q10))
+    high_price = round(lag1_for_pred * np.exp(pred_log_return + q90))
+
+    last_actual = float(g["Modal"].iloc[-1])
+    last_date = g["Date"].iloc[-1]
+    change_val = round(pred - last_actual)
+    change_pct = round((pred - last_actual) / last_actual * 100.0, 1) if last_actual else 0.0
+
+    # AI Market Intelligence Advisory (Gemini Free Tier + Agronomic Engine fallback)
+    ai_advisory = get_ai_market_advisory(
+        market=market,
+        current_price=last_actual,
+        pred_price=round(pred),
+        change_pct=change_pct,
+        target_date=target_date.strftime("%Y-%m-%d"),
+        festival_name=festival_name,
+        oil_inr_chg_30d=raw_feat_dict.get("oil_inr_chg_30d", 0.0),
+        arr_ratio=raw_feat_dict.get("arr_ratio", 0.0),
+        spread_other=raw_feat_dict.get("spread_other", 0.0),
+        low_price=low_price,
+        high_price=high_price,
+        dir_acc=metrics.get("direction_accuracy"),
+    )
 
     recent = g.sort_values("Date").tail(60)[["Date", "Modal"]]
     history = [{"date": d.strftime("%Y-%m-%d"), "modal": float(m)} for d, m in
                zip(recent["Date"], recent["Modal"])]
 
     seasonality, best_month, worst_month = compute_seasonality(g)
-    forecast_points, festival_hits = forecast_horizon(market, g, model, feature_cols, metrics, n_tenders=10, all_df=df)
-
-    last_actual = float(g["Modal"].iloc[-1])
-    last_date = g["Date"].iloc[-1]
+    forecast_points, festival_hits = forecast_horizon(
+        market, g, other_g, model, feature_cols, metrics, n_tenders=10
+    )
 
     return {
         "market": market,
         "target_date": target_date.strftime("%Y-%m-%d"),
         "target_day_name": DAY_NAMES[target_date.weekday()],
         "prediction": round(pred),
-        "last_actual": round(float(last_actual)),
+        "low_price": low_price,
+        "high_price": high_price,
+        "last_actual": round(last_actual),
         "last_date": last_date.strftime("%Y-%m-%d"),
-        "change": round(pred - float(last_actual)),
-        "change_pct": round((pred - float(last_actual)) / float(last_actual) * 100.0, 1) if last_actual else 0.0,
+        "change": change_val,
+        "change_pct": change_pct,
         "mae": metrics.get("mae"),
         "mape": metrics.get("mape"),
-        "model_type": metrics.get("model_type", "model"),
+        "recent_mape": metrics.get("recent_mape"),
+        "direction_accuracy": metrics.get("direction_accuracy"),
+        "model_type": metrics.get("model_type", "SuperBlend"),
         "top_features": metrics.get("top_features", []),
         "history": history,
         "festival_note": festival_name,
@@ -316,6 +313,7 @@ def predict_market(market, df):
         "worst_month": worst_month,
         "forecast_points": forecast_points,
         "festival_hits": festival_hits,
+        "ai_advisory": ai_advisory,
     }
 
 
@@ -391,17 +389,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     text-shadow: 0 0 6px rgba(184,134,43,0.5);
   }
   .price-label { text-align: center; font-size: 12px; color: #a99a80; letter-spacing: 2px; margin-bottom: 2px; }
-  .predicted-for { text-align: center; font-size: 13px; color: var(--copra-cream); margin-bottom: 16px; }
+  .predicted-for { text-align: center; font-size: 13px; color: var(--copra-cream); margin-bottom: 10px; }
   .predicted-for b { color: var(--coir-gold); }
+  .range-band {
+    text-align: center; font-size: 12px; color: #c7b89c; margin-bottom: 10px;
+    background: rgba(184,134,43,0.09); border: 1px solid #4a3826; border-radius: 4px; padding: 5px;
+  }
   .delta { text-align: center; font-size: 15px; margin-bottom: 6px; }
   .delta.up { color: var(--up-red); }
   .delta.down { color: var(--down-green); }
-  .meta-row { display: flex; justify-content: space-between; font-size: 12px; color: #a99a80; margin-top: 14px; }
-  .accuracy { font-size: 11px; color: #7d715e; text-align: center; margin-top: 10px; }
+  .meta-row { display: flex; justify-content: space-between; font-size: 11px; color: #a99a80; margin-top: 14px; }
+  .accuracy { font-size: 11px; color: #7d715e; text-align: center; margin-top: 8px; }
   .festival-note {
     margin-top: 10px; font-size: 12px; text-align: center; color: var(--leaf-green);
     background: rgba(74,93,58,0.15); border: 1px solid var(--leaf-green); border-radius: 4px; padding: 6px;
   }
+
+  .ai-badge {
+    font-size: 11px; font-weight: bold; padding: 3px 9px; border-radius: 3px; letter-spacing: 1px;
+  }
+  .badge-green { background: #3f6b4a; color: #f2e8d5; }
+  .badge-red { background: #a63d2f; color: #f2e8d5; }
+  .badge-gold { background: var(--coir-gold); color: var(--board-black); }
+  .ai-text { font-size: 13px; line-height: 1.5; margin-bottom: 10px; color: var(--copra-cream); }
+  .ai-kn {
+    font-size: 13px; line-height: 1.55; padding: 10px; border-radius: 4px;
+    background: rgba(184,134,43,0.08); border-left: 3px solid var(--coir-gold); color: #ebdcb9;
+  }
+  .ai-source { font-size: 11px; color: #7d715e; margin-top: 10px; display: flex; justify-content: space-between; }
 
   .outlook-list { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
   .outlook-item { display: flex; gap: 10px; align-items: flex-start; line-height: 1.4; }
@@ -416,7 +431,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .chart-wrap h3 { margin: 0 0 10px; font-family: Georgia, serif; font-size: 15px; color: var(--coir-gold); letter-spacing: 1px; }
 
   .features { display: flex; flex-direction: column; gap: 6px; }
-  .feature-bar-row { display: grid; grid-template-columns: 160px 1fr 50px; align-items: center; gap: 8px; font-size: 12px; }
+  .feature-bar-row { display: grid; grid-template-columns: 185px 1fr 45px; align-items: center; gap: 8px; font-size: 12px; }
   .feature-bar-bg { background: #14100b; border-radius: 3px; height: 12px; overflow: hidden; }
   .feature-bar-fill { background: var(--coir-gold); height: 100%; }
 
@@ -432,6 +447,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <div class="boards">
     __BOARD_CARDS__
+  </div>
+
+  <div class="boards">
+    __AI_CARDS__
   </div>
 
   <div class="chart-wrap">
@@ -453,10 +472,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <footer>
-    Predictions are a statistical estimate from historical APMC patterns &mdash;
+    Predictions are statistical estimates from historical APMC patterns &mdash;
     treat as one input alongside your own market knowledge. The 10-tender outlook assumes
-    weather/global-price/fx stay near their current levels, so treat it as directional,
-    not a precise multi-week quote.<br>
+    weather/global-price/fx stay near current levels, so treat it as directional.<br>
     Re-run 1_scrape_incremental.py &rarr; 2_fetch_external_factors.py &rarr; 3_build_features.py &rarr;
     4_train_model.py &rarr; 5_generate_dashboard.py to refresh.
   </footer>
@@ -528,13 +546,29 @@ BOARD_CARD_TEMPLATE = """
   <div class="price-label">PREDICTED MODAL PRICE</div>
   <div class="flap">{digit_spans}</div>
   <div class="predicted-for">for <b>{target_day_name}, {target_date}</b></div>
+  <div class="range-band">80% Expected Range: <b>Rs {low_price:,} &ndash; Rs {high_price:,}</b></div>
   <div class="delta {delta_class}">{delta_arrow} Rs {delta_abs:,} ({change_pct}%) vs last actual (Rs {last_actual:,} on {last_date})</div>
   {festival_html}
   <div class="meta-row">
     <span>Model: {model_type}</span>
-    <span>Walk-forward MAPE: {mape}</span>
+    <span>CV MAPE: {mape}</span>
   </div>
-  <div class="accuracy">Typical error: &plusmn; Rs {mae:,} / quintal (averaged across walk-forward validation folds)</div>
+  <div class="accuracy">Typical error: &plusmn; Rs {mae:,} / quintal &middot; Direction accuracy: {dir_acc}</div>
+</div>
+"""
+
+AI_CARD_TEMPLATE = """
+<div class="board">
+  <div class="board-head">
+    <h2 style="font-size:15px;">{market} -- AI Market Advisor</h2>
+    <span class="ai-badge {badge_class}">{recommendation}</span>
+  </div>
+  <div class="ai-text">{english_summary}</div>
+  <div class="ai-kn">{kannada_advice}</div>
+  <div class="ai-source">
+    <span>Source: {source}</span>
+    <span>Confidence: {confidence}</span>
+  </div>
 </div>
 """
 
@@ -571,6 +605,8 @@ def render_board_card(res):
         target_day_name=res["target_day_name"],
         target_date=res["target_date"],
         digit_spans=digit_spans(res["prediction"]),
+        low_price=res["low_price"],
+        high_price=res["high_price"],
         delta_class="up" if up else "down",
         delta_arrow="&#9650;" if up else "&#9660;",
         delta_abs=abs(res["change"]),
@@ -578,29 +614,61 @@ def render_board_card(res):
         last_actual=res["last_actual"],
         last_date=res["last_date"],
         model_type=res["model_type"],
-        mape=f"{res['mape']:.1f}%" if res.get("mape") is not None else "n/a",
+        mape=f"{res['mape']:.2f}%" if res.get("mape") is not None else "n/a",
         mae=int(res["mae"]) if res.get("mae") is not None else 0,
+        dir_acc=f"{res['direction_accuracy']:.1f}%" if res.get("direction_accuracy") is not None else "n/a",
         festival_html=festival_html,
+    )
+
+
+def render_ai_card(res):
+    if res is None or not res.get("ai_advisory"):
+        return ""
+    adv = res["ai_advisory"]
+    return AI_CARD_TEMPLATE.format(
+        market=res["market"],
+        badge_class=adv["badge_class"],
+        recommendation=adv["recommendation"],
+        english_summary=adv["english_summary"],
+        kannada_advice=adv["kannada_advice"],
+        source=adv["source"],
+        confidence=adv["confidence"],
     )
 
 
 FEATURE_LABELS = {
     "spread_other": "Spread vs other market",
-    "other_ret_4d": "Other market price momentum",
-    "trend_gap_12": "6-week trend gap (mean reversion)",
+    "spread_other_fresh": "Fresh cross-market spread",
+    "other_ret_1": "Other market last return",
+    "other_ret_1_fresh": "Fresh other market return",
+    "other_ret_2": "Other market 2-tender return",
+    "other_age_days": "Other market recency (days)",
+    "trend_gap_4": "2-week trend gap",
+    "trend_gap_12": "6-week trend gap (reversion)",
     "trend_gap_26": "Quarterly trend gap",
-    "vol_12": "Recent price volatility",
+    "ewma_gap_6": "EWMA trend gap",
+    "zscore_12": "6-week volatility z-score",
+    "zscore_26": "Quarterly volatility z-score",
+    "price_accel": "Price momentum acceleration",
+    "up_ratio_8": "8-tender up-day ratio",
+    "range_pct_lag1": "Last tender high-low spread",
+    "modal_pos_lag1": "Last tender modal skewness",
+    "vol_4": "2-week price volatility",
+    "vol_12": "6-week price volatility",
     "ret_lag_1": "Last tender return",
     "ret_lag_2": "2nd last tender return",
     "ret_sum_4": "2-week price momentum",
     "ret_sum_12": "6-week price momentum",
     "arr_ratio": "Arrival volume shock",
-    "oil_chg_30d": "Global coconut oil 30d change",
-    "oil_chg_90d": "Global coconut oil 90d change",
+    "arr_chg_1": "Tender-to-tender arrival change",
+    "oil_chg_30d": "Global coconut oil 30d (USD)",
+    "oil_chg_90d": "Global coconut oil 90d (USD)",
+    "oil_inr_chg_30d": "Landed coconut oil 30d (INR)",
     "fx_chg_30d": "USD/INR exchange rate change",
     "rain_90d": "90-day cumulative rainfall",
     "rain_30d": "30-day cumulative rainfall",
     "gap_days": "Days since previous tender",
+    "is_first_tender_of_week": "Start-of-week tender effect",
     "month_sin": "Annual seasonal cycle",
     "month_cos": "Annual seasonal cycle",
     "is_festival_window": "Festival demand window",
@@ -687,13 +755,17 @@ def main():
             res = predict_market(market, df)
             results.append(res)
             if res:
-                print(f"{market}: predicted Rs {res['prediction']:,} for "
-                      f"{res['target_day_name']} {res['target_date']} "
-                      f"(last actual Rs {res['last_actual']:,} on {res['last_date']})")
+                print(
+                    f"{market}: predicted Rs {res['prediction']:,} "
+                    f"(80% range Rs {res['low_price']:,}-{res['high_price']:,}) "
+                    f"for {res['target_day_name']} {res['target_date']} "
+                    f"[AI: {res['ai_advisory']['recommendation']}]"
+                )
         else:
             results.append(None)
 
     board_cards = "".join(render_board_card(r) for r in results)
+    ai_cards = "".join(render_ai_card(r) for r in results)
     feature_cards = "".join(render_feature_card(r) for r in results)
     outlook_cards = "".join(render_outlook_card(r) for r in results)
     trend_data = [
@@ -722,6 +794,7 @@ def main():
         HTML_TEMPLATE
         .replace("__GENERATED_AT__", datetime.now().strftime("%Y-%m-%d %H:%M"))
         .replace("__BOARD_CARDS__", board_cards)
+        .replace("__AI_CARDS__", ai_cards)
         .replace("__FEATURE_CARDS__", feature_cards)
         .replace("__OUTLOOK_CARDS__", outlook_cards)
         .replace("__TREND_DATA__", json.dumps(trend_data))
@@ -731,7 +804,6 @@ def main():
     with open(OUT_HTML, "w", encoding="utf-8") as f:
         f.write(html)
 
-    # Also sync docs/index.html if docs directory exists for GitHub Pages
     docs_dir = os.path.join(BASE_DIR, "docs")
     if os.path.exists(docs_dir):
         with open(os.path.join(docs_dir, "index.html"), "w", encoding="utf-8") as f:

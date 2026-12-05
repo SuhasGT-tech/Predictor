@@ -1,33 +1,14 @@
 """
 Sends a Kannada-language SMS with:
-  1. The predicted Modal price for the NEXT Tiptur tender (Mon/Thu)
+  1. The predicted Modal price + 80% expected range for the NEXT Tiptur tender (Mon/Thu)
   2. Which month has historically been best to hold/sell in
+  3. AI Market Advisory in Kannada (hold vs sell guidance)
 
-Sent via "SMS Gateway for Android" (https://sms-gate.app) - a free, open-source
-app that turns your own Android phone into an SMS sender via API. This means
-the message goes out as a completely normal SMS from your own number, so none
-of India's DLT/bulk-SMS registration rules apply (those target commercial bulk
-senders, not a personal message from your own phone).
-
-ONE-TIME SETUP
---------------
-1. Install the app on an Android phone you control:
-   https://github.com/capcom6/android-sms-gateway/releases (latest APK)
-2. Open the app -> toggle "Cloud Server" -> tap "Online".
-3. It will show a username and password - keep the app open/logged in
-   (it works in the background; just don't uninstall it or clear its data).
-4. In your GitHub repo: Settings -> Secrets and variables -> Actions -> add:
-     SMS_GATEWAY_USER      = the username from step 3
-     SMS_GATEWAY_PASS      = the password from step 3
-     FATHER_PHONE_NUMBER   = father's number with country code, e.g. +919xxxxxxxxx
+Sent via "SMS Gateway for Android" (https://sms-gate.app).
 
 USAGE
 -----
     python 6_send_sms_forecast.py
-
-Run this 2 days before each Tiptur tender (Saturday for Monday's tender,
-Tuesday for Thursday's tender) - see .github/workflows/send_sms.yml for the
-automated schedule.
 """
 
 import os
@@ -45,6 +26,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import model_utils
+from ai_advisor import get_ai_market_advisory
 
 # Ensure console handles Kannada unicode characters cleanly on Windows
 if hasattr(sys.stdout, "reconfigure"):
@@ -119,57 +101,41 @@ def predict_next_tender():
     if os.path.exists(metrics_path):
         with open(metrics_path) as f:
             metrics = json.load(f)
-    medians = metrics.get("feature_medians", {})
 
     df = pd.read_csv(FEATURES_CSV, parse_dates=["Date"])
     g = df[df["Market"] == MARKET].sort_values("Date").reset_index(drop=True)
+    other_g = df[df["Market"] == "ARSIKERE"].sort_values("Date").reset_index(drop=True)
 
     target_date = next_tender_date(datetime.now())
     festival_flag, festival_name = is_festival_window_for(target_date)
 
+    X, raw_feat_dict = model_utils.build_next_tender_features(
+        MARKET, g, other_g, target_date, festival_flag, feature_cols, metrics
+    )
     last_p = float(g["Modal"].iloc[-1])
-    last_dt = g["Date"].iloc[-1]
-    lp = np.log(g["Modal"])
-    r = lp.diff()
-
-    other_m = "ARSIKERE" if MARKET == "TIPTUR" else "TIPTUR"
-    other_g = df[df["Market"] == other_m].sort_values("Date")
-    other_p = float(other_g["Modal"].iloc[-1]) if len(other_g) else last_p
-    other_ret = float(np.log(other_g["Modal"]).diff(2).iloc[-1]) if len(other_g) >= 3 else 0.0
-
-    row = {
-        "ret_lag_1": float(r.iloc[-1]) if len(r) >= 1 else 0.0,
-        "ret_lag_2": float(r.iloc[-2]) if len(r) >= 2 else 0.0,
-        "ret_lag_3": float(r.iloc[-3]) if len(r) >= 3 else 0.0,
-        "ret_lag_4": float(r.iloc[-4]) if len(r) >= 4 else 0.0,
-        "ret_lag_5": float(r.iloc[-5]) if len(r) >= 5 else 0.0,
-        "ret_sum_4": float(r.iloc[-4:].sum()) if len(r) >= 4 else 0.0,
-        "ret_sum_12": float(r.iloc[-12:].sum()) if len(r) >= 12 else 0.0,
-        "vol_4": float(r.iloc[-4:].std()) if len(r) >= 4 and not pd.isna(r.iloc[-4:].std()) else 0.02,
-        "vol_12": float(r.iloc[-12:].std()) if len(r) >= 12 and not pd.isna(r.iloc[-12:].std()) else 0.03,
-        "trend_gap_12": float(lp.iloc[-1] - np.log(g["Modal"].iloc[-12:].mean())) if len(g) >= 12 else 0.0,
-        "trend_gap_26": float(lp.iloc[-1] - np.log(g["Modal"].iloc[-26:].mean())) if len(g) >= 26 else 0.0,
-        "arr_ratio": float(np.log1p(g["Arrivals"].clip(lower=0)).iloc[-1] - np.log1p(g["Arrivals"].clip(lower=0)).iloc[-12:].mean()) if len(g) >= 12 else 0.0,
-        "gap_days": float((target_date - last_dt.to_pydatetime()).days),
-        "spread_other": float(lp.iloc[-1] - np.log(other_p)),
-        "other_ret_4d": other_ret,
-        "month_sin": float(np.sin(2.0 * np.pi * target_date.month / 12.0)),
-        "month_cos": float(np.cos(2.0 * np.pi * target_date.month / 12.0)),
-        "oil_chg_30d": float(g["oil_chg_30d"].dropna().iloc[-1]) if "oil_chg_30d" in g and g["oil_chg_30d"].notna().any() else 0.0,
-        "oil_chg_90d": float(g["oil_chg_90d"].dropna().iloc[-1]) if "oil_chg_90d" in g and g["oil_chg_90d"].notna().any() else 0.0,
-        "fx_chg_30d": float(g["fx_chg_30d"].dropna().iloc[-1]) if "fx_chg_30d" in g and g["fx_chg_30d"].notna().any() else 0.0,
-        "rain_90d": float(g["rain_90d"].dropna().iloc[-1]) if "rain_90d" in g and g["rain_90d"].notna().any() else 0.0,
-        "rain_30d": float(g["rain_30d"].dropna().iloc[-1]) if "rain_30d" in g and g["rain_30d"].notna().any() else 0.0,
-        "is_festival_window": float(festival_flag),
-    }
-
-    for col in feature_cols:
-        if col not in row or pd.isna(row[col]):
-            row[col] = float(medians.get(col, 0.0))
-
-    X = pd.DataFrame([{c: row[c] for c in feature_cols}])
     pred_log_return = float(model.predict(X)[0])
     pred = round(last_p * np.exp(pred_log_return))
+
+    q10 = float(metrics.get("resid_q10", -0.04))
+    q90 = float(metrics.get("resid_q90", 0.04))
+    low_price = round(last_p * np.exp(pred_log_return + q10))
+    high_price = round(last_p * np.exp(pred_log_return + q90))
+    change_pct = round((pred - last_p) / last_p * 100.0, 1) if last_p else 0.0
+
+    advisory = get_ai_market_advisory(
+        market=MARKET,
+        current_price=last_p,
+        pred_price=pred,
+        change_pct=change_pct,
+        target_date=target_date.strftime("%Y-%m-%d"),
+        festival_name=festival_name,
+        oil_inr_chg_30d=raw_feat_dict.get("oil_inr_chg_30d", 0.0),
+        arr_ratio=raw_feat_dict.get("arr_ratio", 0.0),
+        spread_other=raw_feat_dict.get("spread_other", 0.0),
+        low_price=low_price,
+        high_price=high_price,
+        dir_acc=metrics.get("direction_accuracy"),
+    )
 
     best_month, best_pct = compute_best_month(g)
     best_month_kn = MONTH_NAMES_KN.get(best_month, "")
@@ -177,10 +143,13 @@ def predict_next_tender():
     return {
         "target_date": target_date,
         "prediction": pred,
+        "low_price": low_price,
+        "high_price": high_price,
         "festival_flag": festival_flag,
         "festival_name": festival_name,
         "best_month_kn": best_month_kn,
         "best_pct": best_pct,
+        "kannada_advice": advisory.get("kannada_advice", ""),
     }
 
 
@@ -191,7 +160,7 @@ def compose_message(info):
     lines = [
         "ಟಿಪ್ಟೂರು ಕೊಪ್ರಾ ಬೆಲೆ ಮುನ್ಸೂಚನೆ",
         f"ಮುಂದಿನ ಟೆಂಡರ್: {day_kn}, {date_str}",
-        f"ನಿರೀಕ್ಷಿತ ಬೆಲೆ: ಸುಮಾರು ರೂ. {info['prediction']:,}/ಕ್ವಿಂಟಲ್",
+        f"ನಿರೀಕ್ಷಿತ ಬೆಲೆ: ಸುಮಾರು ರೂ. {info['prediction']:,}/ಕ್ವಿಂಟಲ್ (ಶ್ರೇಣಿ: ರೂ. {info['low_price']:,}-{info['high_price']:,})",
     ]
     if info["best_month_kn"]:
         lines.append(
@@ -200,6 +169,8 @@ def compose_message(info):
         )
     if info["festival_flag"]:
         lines.append(f"ಸೂಚನೆ: {info['festival_name']} ಹಬ್ಬದ ಬೇಡಿಕೆ ಅವಧಿ ಹತ್ತಿರದಲ್ಲಿದೆ")
+    if info.get("kannada_advice"):
+        lines.append(f"ಸಲಹೆ: {info['kannada_advice']}")
     lines.append("(ಇದು ಅಂದಾಜು ಬೆಲೆ, ಖಚಿತವಲ್ಲ)")
 
     return "\n".join(lines)
